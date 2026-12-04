@@ -330,11 +330,23 @@ test('teardown resumes after partial resource deletion', async () => {
   assert.deepEqual(deleted, ['bucket', 'database', 'worker']);
 });
 
-test('operator rejects private repositories and injection-shaped names', async () => {
+test('operator resolves private repositories and rejects injection-shaped names', async () => {
   const io = {
-    github: async () => ({ id: 123, owner: { id: 456 }, private: true, visibility: 'private' }),
+    github: async () => ({
+      id: 123,
+      full_name: 'owner/repo',
+      owner: { id: 456 },
+      private: true,
+      visibility: 'private',
+      default_branch: 'main',
+    }),
   };
-  await assert.rejects(resolveRepository(io, 'owner/repo'), /public/);
+  assert.deepEqual(await resolveRepository(io, 'owner/repo'), {
+    name: 'owner/repo',
+    id: '123',
+    owner: '456',
+    branch: 'refs/heads/main',
+  });
   await assert.rejects(
     resolveRepository(io, "owner/repo'; DROP TABLE scopes;"),
     /owner\/repository/,

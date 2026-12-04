@@ -98,8 +98,6 @@ export async function resolveRepository(
 ): Promise<Repository> {
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name)) throw new Error('Use owner/repository');
   const repo = object(await io.github(name));
-  if (repo['private'] !== false || repo['visibility'] !== 'public')
-    throw new Error('Only public repositories can publish');
   const owner = object(repo['owner']);
   if (!Number.isSafeInteger(repo['id']) || !Number.isSafeInteger(owner['id']))
     throw new Error('Invalid GitHub IDs');
@@ -568,10 +566,13 @@ export const operatorIO: OperatorIO = {
     return result['result'];
   },
   async github(repository) {
+    const token = process.env['GITHUB_TOKEN'];
+    if (!token) throw new Error('Set GITHUB_TOKEN to a token that can read the repository');
     return jsonResponse(
       await fetch(`https://api.github.com/repos/${repository}`, {
         headers: {
           Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${token}`,
           'X-GitHub-Api-Version': '2022-11-28',
           'User-Agent': 'vp-remote-cache-operator',
         },
