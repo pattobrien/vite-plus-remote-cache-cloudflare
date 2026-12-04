@@ -151,14 +151,29 @@ test("expired entries take no slot when a store retires a key's oldest entries",
   }
 });
 
-test('signed GitHub policy denies forks, wrong owners, private repos, non-push events, branches, audiences, and invalid times', async () => {
+test('signed GitHub policy accepts a private repository', async () => {
+  const h = await harness();
+  try {
+    assert.equal(
+      (
+        await h.store(bytes('A'), bytes('S'), bytes('V'), undefined, {
+          token: await h.token({ repository_visibility: 'private' }),
+        })
+      ).status,
+      200,
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('signed GitHub policy denies forks, wrong owners, non-push events, branches, audiences, and invalid times', async () => {
   const h = await harness();
   try {
     for (const claims of [
       { repository_id: '999' },
       { repository_id: 123 },
       { repository_owner_id: '999' },
-      { repository_visibility: 'private' },
       { event_name: 'pull_request' },
       { event_name: 'pull_request_target' },
       { event_name: 'workflow_run' },
@@ -267,7 +282,6 @@ test('pull request tokens publish only to opted-in namespaces from PRs that targ
       { event_name: 'workflow_run', ref: 'refs/heads/main' },
       { repository_id: '999' },
       { repository_owner_id: '999' },
-      { repository_visibility: 'private' },
       { aud: 'https://attacker.example' },
     ])
       assert.equal(await status({ ...pr, ...claims }), 403, JSON.stringify(claims));

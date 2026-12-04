@@ -162,7 +162,6 @@ export async function authorize(
     payload.aud !== scope.endpoint ||
     payload.repository_id !== scope.repository_id ||
     payload.repository_owner_id !== scope.repository_owner_id ||
-    payload.repository_visibility !== 'public' ||
     payload.ref_type !== 'branch' ||
     !event
   ) {
