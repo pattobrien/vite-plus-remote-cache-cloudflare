@@ -142,21 +142,22 @@ export async function authorize(
   ) {
     throw new HttpError(401, 'invalid_token');
   }
-  // A `push` must update the registered branch. A namespace that opts in also accepts
-  // `pull_request` runs whose PR targets that branch. For those, GitHub signs `ref`
-  // `refs/pull/<number>/merge`, `ref_type` `branch`, and the target branch's short name (`main`)
-  // in `base_ref`. The `closed` run of a merged PR has the base branch in `ref` and is denied.
-  // Fork PR runs carry the base repository's IDs too; only GitHub withholding `id-token: write`
-  // from them keeps them out.
+  // A `push` must update the registered branch. A namespace that opts in also accepts the
+  // repository's other branches: a `push` or `workflow_dispatch` on any branch, and a
+  // `pull_request` run whatever branch the PR targets. For a PR, GitHub signs `ref`
+  // `refs/pull/<number>/merge` and `ref_type` `branch`. The `closed` run of a merged PR has the
+  // base branch in `ref` and is denied. Fork PR runs carry the base repository's IDs too; only
+  // GitHub withholding `id-token: write` from them keeps them out.
+  const ref = typeof payload.ref === 'string' ? payload.ref : '';
+  const optedIn = scope.pull_requests === 1;
   const event =
     payload.event_name === 'push'
-      ? payload.ref === scope.branch
-      : payload.event_name === 'pull_request' &&
-        scope.pull_requests === 1 &&
-        typeof payload.ref === 'string' &&
-        /^refs\/pull\/[1-9][0-9]*\/merge$/.test(payload.ref) &&
-        typeof payload.base_ref === 'string' &&
-        `refs/heads/${payload.base_ref}` === scope.branch;
+      ? ref === scope.branch || (optedIn && ref.startsWith('refs/heads/'))
+      : payload.event_name === 'workflow_dispatch'
+        ? optedIn && ref.startsWith('refs/heads/')
+        : payload.event_name === 'pull_request' &&
+          optedIn &&
+          /^refs\/pull\/[1-9][0-9]*\/merge$/.test(ref);
   if (
     !scope.writes_enabled ||
     payload.aud !== scope.endpoint ||

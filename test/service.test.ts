@@ -243,7 +243,7 @@ test('signed GitHub policy denies forks, wrong owners, non-push events, branches
   }
 });
 
-test('pull request tokens publish only to opted-in namespaces from PRs that target the default branch', async () => {
+test('branch and pull request tokens publish only to opted-in namespaces', async () => {
   const h = await harness();
   // Claims GitHub signs for a same-repository `pull_request` run.
   const pr = {
@@ -267,17 +267,16 @@ test('pull request tokens publish only to opted-in namespaces from PRs that targ
     // Namespaces without the opt-in keep the default-branch push policy.
     assert.equal(await status(pr, 'other'), 403);
     assert.equal(await status({}, 'other'), 200);
+    // A stacked PR targets another branch of the repository.
+    assert.equal(await status({ ...pr, base_ref: 'feature' }), 200);
     for (const claims of [
-      { base_ref: 'feature' },
-      { base_ref: 'refs/heads/main' },
-      { base_ref: '' },
-      { base_ref: undefined },
       // The `closed` run of a merged PR carries the base branch in `ref`.
       { ref: 'refs/heads/main' },
       { ref: 'refs/pull/27/head' },
       { ref: 'refs/pull/27/merge/x' },
       { ref_type: 'tag' },
       { event_name: 'push' },
+      { event_name: 'workflow_dispatch' },
       { event_name: 'pull_request_target', ref: 'refs/heads/main' },
       { event_name: 'workflow_run', ref: 'refs/heads/main' },
       { repository_id: '999' },
@@ -285,9 +284,16 @@ test('pull request tokens publish only to opted-in namespaces from PRs that targ
       { aud: 'https://attacker.example' },
     ])
       assert.equal(await status({ ...pr, ...claims }), 403, JSON.stringify(claims));
-    // Push tokens are unaffected by the opt-in.
+    // The opt-in also admits pushes and dispatches on the repository's other branches.
     assert.equal(await status({}), 200);
-    assert.equal(await status({ ref: 'refs/heads/feature' }), 403);
+    assert.equal(await status({ ref: 'refs/heads/feature' }), 200);
+    assert.equal(await status({ event_name: 'workflow_dispatch', ref: 'refs/heads/feature' }), 200);
+    assert.equal(await status({ ref: 'refs/tags/v1', ref_type: 'tag' }), 403);
+    assert.equal(await status({ ref: 'refs/heads/feature' }, 'other'), 403);
+    assert.equal(
+      await status({ event_name: 'workflow_dispatch', ref: 'refs/heads/main' }, 'other'),
+      403,
+    );
     // Turning the opt-in off also stops PR uploads that were already admitted.
     const admitted = await reserve(
       h.db,
