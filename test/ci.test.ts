@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { test } from 'vite-plus/test';
+import { readdir, readFile } from 'node:fs/promises';
+import { URL } from 'node:url';
+import { test, vi } from 'vite-plus/test';
+import { cloudflareAdmin } from '../scripts/ci.ts';
 import { deployTarget, runContext, type Target } from '../scripts/ci/deploy.ts';
 import { parseRepositories, production, productionTarget } from '../scripts/ci/production.ts';
 import { readTemplate, type Config, type OperatorIO } from '../scripts/operator.ts';
@@ -85,7 +88,7 @@ test('CI deployments set up every namespace before one Worker deployment and pre
         default_branch: 'main',
       };
     },
-    async wrangler(args) {
+    async cf(args) {
       log.push(args.slice(0, 2).join(' '));
       if (args[1] === 'migrations' && !migrated) {
         await h.migrate();
@@ -128,7 +131,7 @@ test('CI deployments set up every namespace before one Worker deployment and pre
   const deploys = () => log.filter((entry) => entry === 'prepare' || entry.startsWith('deploy'));
   try {
     const result = await run();
-    assert.deepEqual(deploys(), ['prepare', 'deploy --config']);
+    assert.deepEqual(deploys(), ['prepare', 'deploy --mode']);
     assert.deepEqual(waits, []);
     assert.equal(config!.vars['DEPLOYMENT_ID'], deployment);
     assert.deepEqual(JSON.parse(config!.vars['NAMESPACES']!).sort(), ['one', 'two']);
@@ -157,7 +160,7 @@ test('CI deployments set up every namespace before one Worker deployment and pre
     config = undefined;
     log.length = 0;
     const retry = await run();
-    assert.deepEqual(deploys(), ['prepare', 'deploy --config']);
+    assert.deepEqual(deploys(), ['prepare', 'deploy --mode']);
     assert.equal(retry.endpoints[1]!.enabled, false);
 
     log.length = 0;
@@ -287,7 +290,7 @@ async function productionDatabase() {
       ];
     },
     github: unexpected,
-    wrangler: unexpected,
+    cf: unexpected,
     readConfig: unexpected,
     writeConfig: unexpected,
     lifecycle: unexpected,
@@ -370,5 +373,39 @@ test('production deployments accept pull request uploads only for opted-in names
     assert.deepEqual(printed, ['Disabled pull request uploads for namespace test']);
   } finally {
     await h.close();
+  }
+});
+
+test('workflow steps that run operator setup pass the GitHub token for its repository lookup', async () => {
+  const workflows = new URL('../.github/workflows/', import.meta.url);
+  const deploying: string[] = [];
+  for (const file of await readdir(workflows)) {
+    const workflow = await readFile(new URL(file, workflows), 'utf8');
+    // Each step is a list item at this indent; a step's text ends where the next one starts.
+    for (const step of workflow.split(/^ {6}- /m).slice(1)) {
+      if (!/^ +run: vp run (ci:)?deploy\b/m.test(step)) continue;
+      deploying.push(file);
+      assert.match(step, /^ {10}GITHUB_TOKEN: \$\{\{ github\.token \}\}$/m, file);
+    }
+  }
+  assert.deepEqual(deploying.sort(), ['remote-cache-deploy.yml', 'remote-cache-production.yml']);
+});
+
+test('a refused fixture object request names the request', async () => {
+  const config = await readTemplate();
+  const bucket = config.r2_buckets[0]!.bucket_name;
+  vi.stubGlobal('fetch', async () => new Response('Authentication error', { status: 403 }));
+  vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', 'a'.repeat(32));
+  vi.stubEnv('CLOUDFLARE_API_TOKEN', 'test-token');
+  try {
+    await assert.rejects(
+      cloudflareAdmin(config).exists('e2e/12345678-1234-1234-1234-123456789abc/value'),
+      {
+        message: `Cloudflare API failed (HTTP 403): GET /r2/buckets/${bucket}/objects/e2e/<id>/value\nAuthentication error`,
+      },
+    );
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   }
 });
