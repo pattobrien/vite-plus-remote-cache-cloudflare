@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { test } from 'vite-plus/test';
+import { test, vi } from 'vite-plus/test';
 import {
   runOperator,
+  operatorIO,
   resolveRepository,
   lifecycleRules,
   readTemplate,
@@ -46,7 +47,7 @@ test('operator setup validates before writes and preserves withdrawal on retries
         default_branch: 'main',
       };
     },
-    async wrangler(args) {
+    async cf(args) {
       writes.push(args.join(' '));
       commands.push(args);
       if (failDeploy && args[0] === 'deploy') throw new Error('Deployment failed');
@@ -181,8 +182,8 @@ test('operator upgrade applies migrations before deploying', async () => {
     async writeConfig() {
       steps.push('write');
     },
-    async wrangler(args) {
-      steps.push(args.slice(0, 2).join(' '));
+    async cf(args) {
+      steps.push(args.join(' '));
     },
     async lifecycle() {
       steps.push('lifecycle');
@@ -190,7 +191,11 @@ test('operator upgrade applies migrations before deploying', async () => {
     print() {},
   };
   await runOperator(['upgrade'], io);
-  assert.deepEqual(steps, ['d1 migrations', 'lifecycle', 'deploy --config']);
+  assert.deepEqual(steps, [
+    `d1 migrations apply ${config.d1_databases[0]!.database_id} --dir migrations`,
+    'lifecycle',
+    'deploy --mode operator --force',
+  ]);
 });
 
 test('operator setup creates resources and initializes an empty database', async () => {
@@ -232,7 +237,7 @@ test('operator setup creates resources and initializes an empty database', async
     async writeConfig(value) {
       config = structuredClone(value);
     },
-    async wrangler(args) {
+    async cf(args) {
       if (args[0] === 'd1' && args[1] === 'create') database = true;
       if (args[0] === 'r2' && args[2] === 'create') bucket = true;
       if (args[1] === 'migrations') await h.migrate();
@@ -303,7 +308,7 @@ test('teardown resumes after partial resource deletion', async () => {
       throw new Error('Unexpected lifecycle write');
     },
     print() {},
-    async wrangler(args) {
+    async cf(args) {
       if (args[0] === 'r2') {
         bucket = false;
         deleted.push('bucket');
@@ -351,4 +356,123 @@ test('operator resolves private repositories and rejects injection-shaped names'
     resolveRepository(io, "owner/repo'; DROP TABLE scopes;"),
     /owner\/repository/,
   );
+});
+
+const publicRepository = {
+  id: 123,
+  full_name: 'owner/repo',
+  owner: { id: 456 },
+  private: false,
+  visibility: 'public',
+  default_branch: 'main',
+};
+
+test('a failed API request names the service, the request and the response', async () => {
+  const failure = (call: Promise<unknown>) =>
+    call.then(
+      () => assert.fail('Expected the request to fail'),
+      (error: unknown) => error,
+    );
+  const unexpected = async () => {
+    throw new Error('Unexpected operator call');
+  };
+  let status = 403;
+  let body: string | null = '{"message":"API rate limit exceeded"}';
+  vi.stubGlobal('fetch', async () => new Response(body, { status }));
+  vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', 'a'.repeat(32));
+  vi.stubEnv('CLOUDFLARE_API_TOKEN', 'test-token');
+  try {
+    // GitHub answers 403 to an unauthenticated client that exceeds its rate limit.
+    const limited = 'GitHub API failed (HTTP 403)\n{"message":"API rate limit exceeded"}';
+    const github = await failure(operatorIO.github('owner/repo'));
+    assert.ok(github instanceof Error);
+    assert.equal(github.message, limited);
+    // Setup looks the repository up first, so the same message reaches the deployment log.
+    await assert.rejects(
+      runOperator(
+        [
+          'setup',
+          '--name',
+          'cache',
+          '--namespace',
+          'test',
+          '--repo',
+          'owner/repo',
+          '--origin',
+          'https://cache.example.com',
+        ],
+        {
+          api: unexpected,
+          github: (repository) => operatorIO.github(repository),
+          cf: unexpected,
+          readConfig: unexpected,
+          writeConfig: unexpected,
+          lifecycle: unexpected,
+          print() {},
+        },
+      ),
+      { message: limited },
+    );
+    // A missing repository is not a missing Cloudflare resource, which the operator creates.
+    status = 404;
+    body = null;
+    const missing = await failure(operatorIO.github('owner/repo'));
+    assert.ok(missing instanceof Error && !(missing instanceof ApiError));
+    assert.equal(missing.message, 'GitHub API failed (HTTP 404)');
+    const cloudflare = await failure(operatorIO.api('/r2/buckets/missing'));
+    assert.ok(cloudflare instanceof ApiError);
+    assert.equal(cloudflare.status, 404);
+    assert.equal(cloudflare.message, 'Cloudflare API failed (HTTP 404): GET /r2/buckets/missing');
+    // The response says why. CI logs are public: the message leaves out the account and
+    // resource IDs, in the request and in the response.
+    status = 400;
+    body =
+      '{"success":false,"errors":[{"code":7500,"message":"table scopes has no column named branch"}],' +
+      '"database":"12345678-1234-1234-1234-123456789abc"}\n';
+    const query = await failure(
+      operatorIO.api('/d1/database/12345678-1234-1234-1234-123456789abc/query', 'POST', {
+        sql: 'SELECT 1',
+        params: [],
+      }),
+    );
+    assert.ok(query instanceof ApiError);
+    assert.equal(
+      query.message,
+      'Cloudflare API failed (HTTP 400): POST /d1/database/<id>/query\n' +
+        '{"success":false,"errors":[{"code":7500,"message":"table scopes has no column named branch"}],' +
+        '"database":"<id>"}',
+    );
+    // A long response, such as an HTML error page, is cut short.
+    body = 'x'.repeat(5000);
+    const long = await failure(operatorIO.api('/workers/subdomain'));
+    assert.ok(long instanceof ApiError);
+    assert.equal(
+      long.message,
+      `Cloudflare API failed (HTTP 400): GET /workers/subdomain\n${'x'.repeat(2000)}…`,
+    );
+    assert.equal(new ApiError(404).message, 'Cloudflare API failed (HTTP 404)');
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+test('the GitHub lookup sends GITHUB_TOKEN only when the environment sets one', async () => {
+  const sent: (string | null)[] = [];
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    assert.equal(request.url, 'https://api.github.com/repos/owner/repo');
+    sent.push(request.headers.get('Authorization'));
+    return Response.json(publicRepository);
+  });
+  try {
+    for (const token of ['test-token', '', undefined]) {
+      vi.stubEnv('GITHUB_TOKEN', token);
+      assert.deepEqual(await operatorIO.github('owner/repo'), publicRepository);
+    }
+    assert.deepEqual(sent, ['Bearer test-token', null, null]);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
 });

@@ -13,7 +13,7 @@ import { productionTarget } from './ci/production.ts';
 import { ApiError, operatorIO, query, type Config } from './operator.ts';
 import { retireTestData, seedManual, type Admin } from './e2e/fixtures.ts';
 import { runSuite, type Report } from './e2e/suite.ts';
-import { readJson } from './http.ts';
+import { readJson, readStart } from './http.ts';
 
 const resultsDir = new URL('../e2e-results/', import.meta.url);
 
@@ -82,7 +82,7 @@ export function cloudflareAdmin(config: Config): Admin {
   if (!account || !/^[a-f0-9]{32}$/.test(account) || !token)
     throw new Error('Cloudflare staging credentials are required');
   const bucket = config.r2_buckets[0]!.bucket_name;
-  // This is the authenticated object API used by the pinned Wrangler CLI.
+  // This is the authenticated object API behind `cf r2 objects`.
   // Binary responses cannot pass through the operator's JSON API adapter.
   async function object(key: string, method: string, value?: Uint8Array) {
     if (!/^(e2e|other|manual)\/[a-f0-9-]{36}\/(value|blob)$/.test(key))
@@ -97,8 +97,13 @@ export function cloudflareAdmin(config: Config): Admin {
         signal: AbortSignal.timeout(60000),
       },
     );
+    if (!response.ok && response.status !== 404)
+      throw new ApiError(
+        response.status,
+        `${method} /r2/buckets/${bucket}/objects/${key}`,
+        await readStart(response),
+      );
     await response.body?.cancel();
-    if (!response.ok && response.status !== 404) throw new ApiError(response.status);
     return response.status !== 404;
   }
   return {
